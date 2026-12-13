@@ -19,6 +19,30 @@ function fixture(t) {
   return root;
 }
 
+test('workbench snapshots include central FWC and reject substituted mounts', t => {
+  const component = new URL('../../fwc', import.meta.url);
+  if (!fs.existsSync(new URL('../../fwc/csharp/FwGen/FwGen.csproj', import.meta.url))) {
+    t.skip('Requires a workbench with its FWC component.');
+    return;
+  }
+  const root = fixture(t);
+  const fwc = fs.realpathSync(component);
+  const fw = path.join(root, 'fw');
+  fs.mkdirSync(fw);
+  const mount = path.join(fw, 'fwc');
+  fs.symlinkSync(fwc, mount, 'junction');
+  assert.throws(() => inputFiles(root), { code: 'unsafe-path' });
+  fs.writeFileSync(path.join(root, 'fw.workspace.json'), JSON.stringify({
+    schemaVersion: 1, componentSource: 'workbench', components: ['fwc'],
+  }));
+  const files = inputFiles(root);
+  assert.ok(files.includes('fw/fwc/csharp/FwGen/FwGen.csproj'));
+  assert.ok(!files.some(name => name.includes('/.git/')));
+  fs.unlinkSync(mount);
+  fs.symlinkSync(os.tmpdir(), mount, 'junction');
+  assert.throws(() => inputFiles(root, { exclude: ['fw/fwc'] }), { code: 'unsafe-path' });
+});
+
 function artifact(t) {
   const root = fixture(t); initProject(root);
   const id = 'build_test123456789';

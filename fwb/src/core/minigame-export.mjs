@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { child, digest, fail, fileDigest, physicalPath, readJson, walk } from './files.mjs';
+import { readArtifactJson } from './artifact-json.mjs';
 import { runProcess } from './process.mjs';
 
 export const usesWebConversion = (target, config = {}) => target === 'wechat-minigame' && typeof config.convertScript === 'string';
@@ -20,7 +21,7 @@ export async function convertMinigame(project, stage, input, out, target, profil
     || paths[0] !== child(directory, 'project') || paths[1] !== child(directory, 'web') || paths[2] !== child(directory, 'out')) {
     fail('unsafe-stage', 'Conversion requires separate project/web/out directories in one isolated artifact.');
   }
-  const marker = readJson(child(directory, 'manifest.json'));
+  const marker = readArtifactJson(child(directory, 'manifest.json'));
   if (marker.status !== 'building' || marker.target !== target || marker.profile !== profile || marker.id !== path.basename(directory)) fail('unsafe-stage', 'Conversion requires the active matching build manifest.');
   const script = child(stage, config.convertScript);
   if (!fs.existsSync(script) || !fs.statSync(script).isFile()) fail('convert-script-missing', `Conversion script missing from snapshot: ${config.convertScript}`);

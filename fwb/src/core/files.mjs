@@ -27,8 +27,9 @@ export function child(root, relative) {
   return physicalPath(full);
 }
 
-export function readJson(file) {
-  if (fs.statSync(file).size > maxJsonBytes) fail('oversize-json', `JSON is too large: ${file}`);
+export function readJson(file, { maxBytes = maxJsonBytes } = {}) {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) fail('invalid-json-limit', 'JSON byte limit must be a positive safe integer.');
+  if (fs.statSync(file).size > maxBytes) fail('oversize-json', `JSON is too large: ${file}`);
   return JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
 }
 
@@ -45,14 +46,15 @@ export function fileDigest(file) {
   return hash.digest('hex');
 }
 
-export function atomicJson(file, value) {
+export function atomicJson(file, value, { maxBytes = maxJsonBytes } = {}) {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) fail('invalid-json-limit', 'JSON byte limit must be a positive safe integer.');
   physicalPath(file);
   let content = JSON.stringify(value, null, 2) + '\n';
-  if (Buffer.byteLength(content) > maxJsonBytes) {
+  if (Buffer.byteLength(content) > maxBytes) {
     // Preserve the first serialization's exact JSON value, including strings
     // and toJSON results, while removing only insignificant formatting.
     content = JSON.stringify(JSON.parse(content)) + '\n';
-    if (Buffer.byteLength(content) > maxJsonBytes) fail('oversize-json', `JSON is too large: ${file}`);
+    if (Buffer.byteLength(content) > maxBytes) fail('oversize-json', `JSON is too large: ${file}`);
   }
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const temporary = `${file}.${randomUUID()}.tmp`;

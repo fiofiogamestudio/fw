@@ -1,5 +1,7 @@
 # Resource budgets and local delivery
 
+The build manifest and frozen delivery input inventory can each use up to 64 MiB of UTF-8 JSON. Project configuration retains its 4 MiB default. Listing, validation, delivery and evidence updates must keep the complete inventory. Rebuild incomplete artifacts. In workbench mode the snapshot resolves only declared FWC and FWE mounts to the matching component in this workspace. It rejects substituted links.
+
 FWB owns preparation, copying, measurements and artifact identity. A game owns its resource references, acceptable image quality, media selection and gameplay behavior. Browser Web/H5 output is not a native mobile package or a mini-game runtime.
 
 ## Optional configuration

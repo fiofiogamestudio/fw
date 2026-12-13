@@ -5,6 +5,7 @@ import { createDeflateRaw } from 'node:zlib';
 import { Transform, Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { atomicJson, child, fail, fileDigest, outputsFingerprint, physicalPath, readJson, walk } from './files.mjs';
+import { readArtifactJson } from './artifact-json.mjs';
 import { readArtifact, validateArtifact } from './build.mjs';
 import { runProcess } from './process.mjs';
 import { validateRelativeAssetPath } from './external-assets.mjs';
@@ -106,7 +107,7 @@ export async function deliverArtifact(root, id, { destination, zip = false, late
       if (hook.inputs) {
         const indexFile = child(artifact.directory, hook.inputs.path);
         if (fileDigest(indexFile) !== hook.inputs.sha256) fail('changed-validation-inputs', 'Frozen validation input index changed.');
-        const index = readJson(indexFile);
+        const index = readArtifactJson(indexFile);
         if (index.schemaVersion !== 1 || !Array.isArray(index.files) || !Array.isArray(index.exclude)) fail('invalid-validation-inputs', 'Invalid frozen validation input index.');
         const actual = new Set(inputFiles(stage, { exclude: index.exclude }));
         if (actual.size !== index.files.length || index.files.some(file => !actual.has(file.path) || fs.statSync(child(stage, file.path)).size !== file.size || fileDigest(child(stage, file.path)) !== file.sha256)) fail('changed-validation-inputs', 'Frozen validation dependencies changed; rebuild before delivering.');

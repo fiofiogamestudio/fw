@@ -1,5 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { execFileSync } from 'node:child_process';
 import { atomicJson, child, digest, fail, physicalPath, readJson, sectionValue, walk } from './files.mjs';
 import { targets, retiredTargetMessage } from '../platforms.mjs';
 import { validateToolPaths } from './environment.mjs';
@@ -61,21 +63,78 @@ export function validateConfig(config) {
   return config;
 }
 
-export function inputFiles(root, config = {}) {
+// Only the two registered component mounts can point outside the game.
+// All other input paths, including files inside a mount, remain physical.
+export function workbenchMounts(root) {
+  const manifest = child(root, 'fw.workspace.json');
+  const mounts = new Map();
+  if (!fs.existsSync(manifest)) return mounts;
+  const workspace = readJson(manifest);
+  if (workspace.componentSource !== 'workbench') return mounts;
+  const workbench = fileURLToPath(new URL('../../../', import.meta.url));
+  for (const id of ['fwc', 'fwe']) {
+    if (!workspace.components?.includes(id)) continue;
+    const candidates = id === 'fwc' ? ['fw/fwc', 'fw', 'fwc'] : ['fw/fwe', 'fwe'];
+    for (const relative of candidates) {
+      const mount = path.join(root, relative);
+      if (!fs.lstatSync(mount, { throwIfNoEntry: false })?.isSymbolicLink()) continue;
+      physicalPath(path.dirname(mount));
+      const target = child(workbench, id);
+      const linkTarget = path.resolve(path.dirname(mount), fs.readlinkSync(mount));
+      if (path.relative(target, linkTarget) || path.relative(target, fs.realpathSync.native(mount)) || !fs.statSync(target).isDirectory()) {
+        fail('unsafe-path', 'Unexpected workbench component mount: ' + mount);
+      }
+      mounts.set(relative, target);
+    }
+  }
+  return mounts;
+}
+
+export function inputPath(root, relative, mounts) {
+  if (typeof relative !== 'string') fail('unsafe-path', 'Use a project-relative path without traversal.');
+  relative = relative.replaceAll('\\', '/');
+  for (const [prefix, target] of mounts) {
+    if (relative === prefix) return target;
+    if (relative.startsWith(prefix + '/')) return child(target, relative.slice(prefix.length + 1));
+  }
+  return child(root, relative);
+}
+
+export function inputFiles(root, config = {}, mounts = workbenchMounts(root)) {
   const excluded = (config.exclude ?? []).map(value => value.replaceAll('\\', '/'));
-  excluded.forEach(value => child(root, value));
-  return walk(root, { skip(relative, item) {
+  excluded.forEach(value => inputPath(root, value, mounts));
+  function skip(relative) {
     const parts = relative.split('/');
     if (parts.some(part => ['.git', '.godot', '.local', '.fwb', 'node_modules', 'bin', 'obj', '.vs', '.idea'].includes(part))) return true;
     if (parts[0] === 'dist' || parts[0] === 'build') return true;
-    if (item.name === '.env' || item.name.startsWith('.env.') || /\.(?:keystore|jks|p12|p8|pem|mobileprovision)$/i.test(item.name) || item.name === 'export_credentials.cfg') return true;
-    return excluded.some(value => relative === value || relative.startsWith(value.replaceAll('\\', '/') + '/'));
-  }});
+    const name = parts.at(-1);
+    if (/\.import~RF[0-9a-f]+\.TMP$/i.test(name)) return true;
+    if (name === '.env' || name.startsWith('.env.') || /\.(?:keystore|jks|p12|p8|pem|mobileprovision)$/i.test(name) || name === 'export_credentials.cfg') return true;
+    return excluded.some(value => relative === value || relative.startsWith(value + '/'));
+  }
+  const files = walk(root, { skip: relative => mounts.has(relative) || skip(relative) });
+  for (const [prefix, target] of mounts) {
+    if (skip(prefix)) continue;
+    const source = execFileSync('git', ['--no-optional-locks', 'ls-files', '-coz', '--exclude-standard'], {
+      cwd: target, encoding: 'utf8', windowsHide: true,
+    });
+    for (const name of new Set(source.split('\0').filter(Boolean))) {
+      const relative = prefix + '/' + name;
+      if (skip(relative)) continue;
+      const info = fs.lstatSync(child(target, name), { throwIfNoEntry: false });
+      if (!info) continue;
+      if (!info.isFile()) fail('unsafe-path', 'Expected a regular workbench source file: ' + name);
+      files.push(relative);
+      if (files.length > 200000) fail('too-many-files', 'Project exceeds the build file limit.');
+    }
+  }
+  return mounts.size ? files.sort() : files;
 }
 
 export function inspectProject(root, config) {
   const projectText = fs.readFileSync(child(root, 'project.godot'), 'utf8');
-  const files = inputFiles(root, config);
+  const mounts = workbenchMounts(root);
+  const files = inputFiles(root, config, mounts);
   const features = sectionValue(projectText, 'application', 'config/features') ?? '';
   let runtime = features.includes('C#') ? 'csharp' : 'gdscript';
   let fwc;
@@ -85,10 +144,11 @@ export function inspectProject(root, config) {
     runtime = sectionValue(source, 'runtime', 'game') ?? 'csharp';
     const generator = sectionValue(source, 'dotnet', 'fwgen');
     if (!generator) fail('fwc-generator-missing', 'fw.toml must identify [dotnet].fwgen before FWB can prepare this FWC project.');
-    const generatorPath = child(root, generator);
+    inputPath(root, generator, mounts);
+    const generatorPath = path.resolve(root, generator);
     const component = path.resolve(path.dirname(generatorPath), '../..');
     if (!component.startsWith(root + path.sep)) fail('invalid-fwc-path', 'FWC generator must be inside the game project.');
-    const spec = path.join(component, 'docs/spec.md');
+    const spec = inputPath(root, path.relative(root, path.join(component, 'docs/spec.md')).split(path.sep).join('/'), mounts);
     const baselineGodotVersion = fs.existsSync(spec) ? fs.readFileSync(spec, 'utf8').match(/Godot[：:]\s*`(4\.\d+\.\d+)`/)?.[1] : undefined;
     fwc = { path: path.relative(root, component).replaceAll('\\', '/'), generator, runtime, baselineGodotVersion };
   }
@@ -96,7 +156,7 @@ export function inspectProject(root, config) {
   return {
     runtime, renderer: sectionValue(projectText, 'rendering', 'renderer/rendering_method') ?? 'forward_plus',
     extensions: files.filter(file => file.endsWith('.gdextension')),
-    usesThreads: files.some(file => file.endsWith('.gd') && /\bThread\s*\.\s*new\s*\(/.test(fs.readFileSync(path.join(root, file), 'utf8'))),
+    usesThreads: files.some(file => file.endsWith('.gd') && /\bThread\s*\.\s*new\s*\(/.test(fs.readFileSync(inputPath(root, file, mounts), 'utf8'))),
     csharpFiles: files.filter(file => file.endsWith('.cs') && !file.startsWith(fwc?.path + '/')),
     fwc,
   };

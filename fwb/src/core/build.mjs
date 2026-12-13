@@ -5,8 +5,9 @@ import { prepareAndroidTools } from './android-tools.mjs';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { readProject, inputFiles } from './project.mjs';
+import { readProject, inputFiles, inputPath, workbenchMounts } from './project.mjs';
 import { atomicJson, child, digest, fail, fileDigest, outputsFingerprint, physicalPath, readJson, sectionValue, walk } from './files.mjs';
+import { atomicArtifactJson, readArtifactJson } from './artifact-json.mjs';
 import { runProcess } from './process.mjs';
 import { doctor, resolveAndroidGradleDirectory, resolvePresetName } from '../doctor.mjs';
 import { validateNativeOutputs } from './native-validation.mjs';
@@ -28,11 +29,11 @@ const artifactDirectory = (root, id) => {
   if (!/^build_[a-zA-Z0-9_-]{10,100}$/.test(id)) fail('invalid-artifact-id', 'Invalid build artifact ID.');
   return child(artifactRoot(root), id);
 };
-const store = (directory, manifest) => atomicJson(path.join(directory, 'manifest.json'), manifest);
+const store = (directory, manifest) => atomicArtifactJson(path.join(directory, 'manifest.json'), manifest);
 
 export function readArtifact(root, id) {
   const directory = artifactDirectory(root, id);
-  const manifest = readJson(child(directory, 'manifest.json'));
+  const manifest = readArtifactJson(child(directory, 'manifest.json'));
   if (manifest.schemaVersion !== 1 || manifest.id !== id || !Array.isArray(manifest.outputs)) fail('invalid-artifact', 'Invalid artifact manifest.');
   return { ...manifest, directory };
 }
@@ -87,10 +88,11 @@ function presetSection(source, name) {
 }
 
 function copySnapshot(project, stage) {
-  const files = inputFiles(project.root, project.config);
+  const mounts = workbenchMounts(project.root);
+  const files = inputFiles(project.root, project.config, mounts);
   const records = [];
   for (const relative of files) {
-    const source = child(project.root, relative);
+    const source = inputPath(project.root, relative, mounts);
     const destination = child(stage, relative);
     fs.mkdirSync(path.dirname(destination), { recursive: true });
     fs.copyFileSync(source, destination);
@@ -305,7 +307,7 @@ export async function buildProject(root, { target = 'web', profile = 'debug', si
       const script = project.config.targets[target].deliveryValidationScript;
       const files = inputFiles(stage, project.config).map(relative => ({ path: relative, size: fs.statSync(child(stage, relative)).size, sha256: fileDigest(child(stage, relative)) }));
       const inputs = { schemaVersion: 1, exclude: project.config.exclude ?? [], files };
-      const inputsPath = path.join(directory, 'delivery-validation-inputs.json'); atomicJson(inputsPath, inputs);
+      const inputsPath = path.join(directory, 'delivery-validation-inputs.json'); atomicArtifactJson(inputsPath, inputs);
       manifest.deliveryValidation = { script, sha256: fileDigest(child(stage, script)), inputs: { path: 'delivery-validation-inputs.json', sha256: fileDigest(inputsPath) } };
     }
     manifest.budgets = project.config.targets[target]?.budgets ?? {};
@@ -320,12 +322,12 @@ export async function buildProject(root, { target = 'web', profile = 'debug', si
     emit('built', 'Package validated. Browser/device and platform acceptance are separate.');
     return readArtifact(project.root, id);
   } catch (error) {
+    error.artifactId = id;
     if (fs.existsSync(directory) && fs.statSync(directory).isDirectory()) {
       try {
-        const current = fs.existsSync(path.join(directory, 'manifest.json')) ? readJson(path.join(directory, 'manifest.json')) : manifest;
+        const current = fs.existsSync(path.join(directory, 'manifest.json')) ? readArtifactJson(path.join(directory, 'manifest.json')) : manifest;
         store(directory, { ...current, ...manifest, validation: current.validation, status: 'failed', error: { code: error.code ?? 'build-failed', message: error.message }, completedAt: new Date().toISOString() });
         emit('failed', error.message);
-        error.artifactId = id;
       } catch { /* Preserve the original error even if the artifact disk is unavailable. */ }
     }
     throw error;

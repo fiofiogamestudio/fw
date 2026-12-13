@@ -78,3 +78,15 @@ test('the reader still rejects any on-disk JSON above 4 MiB', t => {
   fs.writeFileSync(file, JSON.stringify({message: 'x'.repeat(maximum)}));
   assert.throws(() => readJson(file), {code: 'oversize-json'});
 });
+
+test('explicit JSON byte budgets remain positive and bounded and preserve existing files on rejection', t => {
+  const {file} = fixture(t); atomicJson(file, {original: true});
+  const before = fs.readFileSync(file);
+  for (const maxBytes of [0, -1, 1.5, Infinity, NaN]) {
+    assert.throws(() => readJson(file, {maxBytes}), {code: 'invalid-json-limit'});
+    assert.throws(() => atomicJson(file, {}, {maxBytes}), {code: 'invalid-json-limit'});
+  }
+  assert.throws(() => readJson(file, {maxBytes: 1}), {code: 'oversize-json'});
+  assert.throws(() => atomicJson(file, {}, {maxBytes: 1}), {code: 'oversize-json'});
+  assert.deepEqual(fs.readFileSync(file), before);
+});
