@@ -13,12 +13,13 @@ async function bridge(tap, config = { taptap: { enabled: true, rewardedAdUnitId:
   context.FWBTapTap.initialize(json => events.push(JSON.parse(json)), JSON.stringify(config));
   assert.equal(events.length, 0, 'init must remain asynchronous');
   await tick();
-  return { api: context.FWBTapTap, events };
+  return { api: context.FWBTapTap, events, context };
 }
 function adSdk() {
   const state = { calls: 0, destroyed: 0 };
-  const tap = { createRewardedVideoAd() {
+  const tap = { createRewardedVideoAd(options) {
     state.calls++;
+    state.options = { ...options };
     return { onClose(fn) { state.close = fn; }, onError(fn) { state.error = fn; },
       load: () => Promise.resolve(), show: () => Promise.resolve(), destroy() { state.destroyed++; } };
   } };
@@ -34,6 +35,23 @@ test('disabled/missing TapTap never claims SDK capabilities or downloads a SDK',
     await tick();
     assert.ok(events.slice(1).every(event => event.status === 'unavailable'));
     assert.equal(events[0].login, false);
+  }
+});
+
+test('only configured rewarded ads pass the selected orientation to TapTap', async () => {
+  for (const orientation of [undefined, 'portrait', 'landscape']) {
+    const { tap, state } = adSdk();
+    tap.createInterstitialAd = tap.createRewardedVideoAd;
+    const { api } = await bridge(tap, { taptap: { enabled: true, rewardedAdUnitId: 'reward',
+      interstitialAdUnitId: 'break', rewardedAdOrientation: orientation } });
+    api.requestAd('rewarded', '1');
+    await tick();
+    state.close({ isEnded: true });
+    assert.deepEqual(state.options, orientation ? { adUnitId: 'reward', orientation } : { adUnitId: 'reward' });
+    api.requestAd('commercial', '2');
+    await tick();
+    state.close({});
+    assert.deepEqual(state.options, { adUnitId: 'break' });
   }
 });
 
@@ -233,4 +251,86 @@ test('invalid archive write identity never reports confirmed remote success', as
   await tick();
   assert.equal(events.at(-1).status, 'error');
   assert.equal(events.at(-1).remote_outcome, 'unknown');
+});
+
+test('a close from the shared SDK during load cannot finish or reward the new ad', async () => {
+  let load, close, showCalls = 0;
+  const { api, events } = await bridge({ createRewardedVideoAd: () => ({
+    onClose(fn) { close = fn; }, onError() {}, load() { return new Promise(r => { load = r; }); },
+    show() { showCalls++; },
+  }) });
+  api.requestAd('rewarded', 'waiting');
+  await tick();
+  close({ isEnded: true });
+  const premature = events.filter(e => e.type === 'ad');
+  load();
+  await tick();
+  close({ isEnded: false });
+  assert.deepEqual(premature, []);
+  assert.equal(showCalls, 1);
+  assert.equal(events.at(-1).status, 'cancelled');
+  assert.ok(events.every(e => !e.reward_eligible));
+});
+
+test('a hung load releases play and allows a retry, without showing the old ad later', async () => {
+  const closes = new Set(), errors = new Set();
+  let resolveFirst, attempts = 0, shown = 0;
+  const shared = {
+    onClose(fn) { closes.add(fn); }, offClose(fn) { closes.delete(fn); },
+    onError(fn) { errors.add(fn); }, offError(fn) { errors.delete(fn); },
+    load() { if (++attempts === 1) return new Promise(r => { resolveFirst = r; }); },
+    show() { shown++; },
+  };
+  const { api, events } = await bridge({ createRewardedVideoAd: () => shared }, undefined, true);
+  api.requestAd('rewarded', 'first');
+  await tick();
+  const stale = [...closes][0];
+  await new Promise(r => setTimeout(r, 25));
+  const timeout = events.at(-1);
+  assert.equal(timeout.status, 'error');
+  assert.equal(timeout.reward_eligible, false);
+  assert.ok(!timeout.pending, 'no visible SDK ad to pause the game');
+  assert.equal(closes.size + errors.size, 0);
+  api.requestAd('rewarded', 'retry');
+  await tick();
+  resolveFirst();
+  stale({ isEnded: true });
+  await tick();
+  assert.equal(shown, 1);
+  for (const close of closes) close({ isEnded: true });
+  assert.deepEqual(events.filter(e => e.reward_eligible).map(e => e.request_id), ['retry']);
+  assert.equal(closes.size + errors.size, 0);
+});
+
+test('a visible game tap after a lost show callback releases play but never overlaps SDK ads', async () => {
+  const { tap, state } = adSdk();
+  const { api, events, context } = await bridge(tap, undefined, true);
+  const handlers = new Set();
+  context.document = { visibilityState: 'visible' };
+  context.addEventListener = (name, fn) => { if (name === 'pointerdown') handlers.add(fn); };
+  context.removeEventListener = (name, fn) => handlers.delete(fn);
+  api.requestAd('rewarded', 'shown');
+  await new Promise(r => setTimeout(r, 25));
+  assert.equal(events.at(-1).pending, true);
+  const pointer = isTrusted => { for (const fn of handlers) fn({isTrusted,target:{tagName:'CANVAS'}}); };
+  pointer(false);
+  assert.equal(events.at(-1).pending, true);
+  context.document.visibilityState = 'hidden';
+  pointer(true);
+  assert.equal(events.at(-1).pending, true);
+  context.document.visibilityState = 'visible';
+  pointer(true);
+  assert.equal(events.at(-1).type, 'ad_settled');
+  assert.equal(handlers.size, 0);
+  api.requestAd('rewarded', 'overlap');
+  await tick();
+  assert.equal(state.calls, 1);
+  assert.equal(events.at(-1).message, 'busy');
+  state.close({isEnded:true});
+  assert.equal(events.filter(e => e.type === 'ad_settled').length, 1);
+  assert.ok(events.every(e => !e.reward_eligible));
+  api.requestAd('rewarded', 'after-close');
+  await tick();
+  assert.equal(state.calls, 2);
+  state.close({isEnded:false});
 });

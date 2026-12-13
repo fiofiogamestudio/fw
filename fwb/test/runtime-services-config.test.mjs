@@ -19,3 +19,10 @@ test('save/ads configuration rejects implicit account bindings and unsafe pacing
     { ads: { accountId: 'player' } },
   ]) assert.throws(() => validateRuntimeConfig(config), { code: 'invalid-config' });
 });
+
+test('TapTap rewarded ad orientation accepts the two supported orientations', () => {
+  for (const rewardedAdOrientation of ['portrait', 'landscape']) validateRuntimeConfig({ taptap: { rewardedAdOrientation } });
+  for (const rewardedAdOrientation of ['auto', '', 1, null]) {
+    assert.throws(() => validateRuntimeConfig({ taptap: { rewardedAdOrientation } }), { code: 'invalid-config' });
+  }
+});

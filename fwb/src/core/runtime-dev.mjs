@@ -18,7 +18,8 @@ export function validateRuntimeConfig(config) {
     if (config.sdk.mock !== undefined && typeof config.sdk.mock !== 'boolean') fail('invalid-config', 'runtime.sdk.mock must be boolean.');
   }
   if (config.taptap !== undefined) {
-    keys(config.taptap, ['enabled', 'cloudSave', 'rewardedAdUnitId', 'interstitialAdUnitId'], 'runtime.taptap');
+    keys(config.taptap, ['enabled', 'cloudSave', 'rewardedAdUnitId', 'rewardedAdOrientation', 'interstitialAdUnitId'], 'runtime.taptap');
+    if (config.taptap.rewardedAdOrientation !== undefined && !['portrait', 'landscape'].includes(config.taptap.rewardedAdOrientation)) fail('invalid-config', 'runtime.taptap.rewardedAdOrientation must be portrait or landscape.');
     for (const key of ['enabled', 'cloudSave']) if (config.taptap[key] !== undefined && typeof config.taptap[key] !== 'boolean') fail('invalid-config', `runtime.taptap.${key} must be boolean.`);
     for (const key of ['rewardedAdUnitId', 'interstitialAdUnitId']) if (config.taptap[key] !== undefined && (typeof config.taptap[key] !== 'string' || !/^[a-zA-Z0-9_-]{1,160}$/.test(config.taptap[key]))) fail('invalid-config', `runtime.taptap.${key} must be a public ad unit identifier.`);
   }

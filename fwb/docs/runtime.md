@@ -25,6 +25,8 @@ FwbPlatform="*res://addons/fwb/platform.gd"
 
 TapTap 默认禁用；上例只允许检测容器。广告另外配置公开 `rewardedAdUnitId` / `interstitialAdUnitId`，云存档另外设 `cloudSave: true`。配置不接受密钥。可选 `requestTimeoutMs` 范围 1000–120000；Tap 云请求默认 30 秒，广告默认 120 秒。Poki 保留既有 10 秒初始化、120 秒广告截止时间。
 
+固定方向的 H5 游戏可设置 `runtime.taptap.rewardedAdOrientation`。竖屏用 `portrait`，横屏用 `landscape`，并选择当前应用对应方向的激励广告位。桥接会将配置的方向作为 `orientation` 传给 `tap.createRewardedVideoAd`。省略此项时，桥接沿用只传 `adUnitId` 的调用方式。
+
 ## 接口和职责
 
 ```gdscript
@@ -47,7 +49,7 @@ if result.status == "success" and result.reward_eligible and not result.simulate
 - `request_rewarded_ad()` 和 `request_commercial_ad()` 总是异步。统一结果为 `success / cancelled / unavailable / error`，附 `kind`、`message`、`reward_eligible`、`simulated`、`platform`；桥接请求另有 `request_id`。
 - 激励广告仅在官方 SDK Promise 返回布尔值 `true` 时拥有奖励资格；`false` 或未返回布尔值时为 `cancelled`。SDK 没有区分取消、未展示或无填充时，FWB 不推断具体原因。
 - 普通广告的 `success` 仅表示广告机会流程已结束，不能证明广告实际展示，永远不产生奖励资格。
-- 同时只能有一个广告请求；第二个返回 `error/busy`。超时后的晚到结果不再发放资格；超时不能取消 SDK，直到原请求实际结束前保留广告暂停原因和请求锁，不允许再次调用广告 SDK。
+- 同时只能有一个广告请求；第二个返回 `error/busy`。超时后的晚到结果不再发放资格；TapTap 加载超时后取消本次展示并恢复游戏，迟到的加载结果不再调用 show。只有调用 show 后收到的关闭回调才能判定奖励。已经开始展示时不能强制取消 SDK，超时后可在游戏画布重新可交互时由真实点击恢复游戏。原请求结束前仍保留广告请求锁，不允许重叠调用 SDK。
 
 ## 移动 Web 通用层
 

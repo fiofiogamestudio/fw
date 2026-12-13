@@ -1,6 +1,6 @@
 /* TapTap H5 provider. The TapTap App supplies globalThis.tap; no SDK is downloaded.
- * Contract: official @taptap/instant-games-open-mcp 1.24.14 (2026-10-08),
- * docs://cloud-save/overview and get_ad_integration_guide. See docs/runtime.md.
+ * Contracts: official @taptap/instant-games-open-mcp cloud save guide (1.24.14)
+ * and get_ad_integration_guide (1.24.16). See docs/runtime.md.
  */
 (function installFWBTapTap(root) {
   'use strict';
@@ -111,33 +111,63 @@
         let ad;
         let finished = false;
         let timedOut = false;
+        let showing = false;
+        let resumed = false;
+        const resume = () => {
+          if (resumed) return;
+          resumed = true;
+          root.removeEventListener?.('pointerdown', onReturn, true);
+          emit({ type: 'ad_settled', request_id: String(requestId) });
+        };
+        const onReturn = event => {
+          // A real tap reaching the visible game canvas proves the overlay no longer blocks play.
+          // Do not clear adPending: a missing SDK callback must never allow overlapping ads.
+          if (event.isTrusted && event.target?.tagName === 'CANVAS' && root.document?.visibilityState === 'visible') resume();
+        };
+        const onClose = result => {
+          if (!showing || finished) return;
+          const completed = kind === 'rewarded' && result?.isEnded === true;
+          finish(kind === 'rewarded' && !completed ? 'cancelled' : 'success', completed);
+        };
+        const onError = error => finish('error', false, message(error));
         let timer;
         const finish = (status, eligible, error) => {
           if (finished) return;
           finished = true;
           root.clearTimeout(timer);
           adPending = false;
+          try { ad?.offClose?.(onClose); } catch (_) { /* Optional SDK method. */ }
+          try { ad?.offError?.(onError); } catch (_) { /* Optional SDK method. */ }
           try { ad?.destroy?.(); } catch (_) { /* Already detached by container. */ }
-          if (timedOut) emit({ type: 'ad_settled', request_id: String(requestId) });
+          if (timedOut) resume();
           else emit({ ...base, status, reward_eligible: eligible, message: error || '' });
         };
-        timer = root.setTimeout(() => {
+        const expire = () => {
           if (finished) return;
+          // A stalled load has no visible ad. Its eventual continuation cannot call show().
+          if (!showing) { finish('error', false, 'TapTap ad timeout'); return; }
           timedOut = true;
-          // The SDK cannot be cancelled. Retain the lock and interruption until settlement.
+          root.addEventListener?.('pointerdown', onReturn, true);
+          // A visible SDK overlay cannot be cancelled. Retain the lock until settlement.
           emit({ ...base, status: 'error', message: 'TapTap ad timeout', pending: true });
-        }, config.requestTimeoutMs || 120000);
+        };
+        timer = root.setTimeout(expire, timeoutMs());
         try {
           const rewarded = kind === 'rewarded';
-          ad = sdk[rewarded ? 'createRewardedVideoAd' : 'createInterstitialAd']({ adUnitId: config.taptap[rewarded ? 'rewardedAdUnitId' : 'interstitialAdUnitId'] });
+          const options = { adUnitId: config.taptap[rewarded ? 'rewardedAdUnitId' : 'interstitialAdUnitId'] };
+          if (rewarded && config.taptap.rewardedAdOrientation !== undefined) options.orientation = config.taptap.rewardedAdOrientation;
+          ad = sdk[rewarded ? 'createRewardedVideoAd' : 'createInterstitialAd'](options);
           if (!ad || !['onClose', 'onError', 'load', 'show'].every(name => typeof ad[name] === 'function')) throw new Error('Incomplete TapTap ad instance');
-          ad.onClose(result => finish(rewarded && result?.isEnded !== true ? 'cancelled' : 'success', rewarded && result?.isEnded === true));
-          ad.onError(error => finish('error', false, message(error)));
+          ad.onClose(onClose);
+          ad.onError(onError);
+          if (finished) return;
           await ad.load();
           if (finished) return;
-          if (timedOut) { finish('error', false, 'expired'); return; }
           // A resolved show() is not a reward. Only onClose({isEnded:true}) qualifies.
           emit({ type: 'ad_started', kind, request_id: String(requestId) });
+          root.clearTimeout(timer);
+          timer = root.setTimeout(expire, config.requestTimeoutMs || 120000);
+          showing = true;
           await ad.show();
         } catch (error) { finish('error', false, message(error)); }
       });
