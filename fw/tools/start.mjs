@@ -13,17 +13,23 @@ const components = {
   fwe: { label: 'Content editor', entry: 'bin/start.js' },
   fwc: { label: 'Godot framework / open a host project', entry: 'tools/start.ps1' },
   fws: { label: 'Agent skills', entry: 'tools/start.ps1' },
+  redemption: { label: '游戏兑换码 / 生成与反查', root: 'fwe', entry: 'bin/start.js', app: 'apps/redemption/app.fwe.json' },
 };
 
 async function main(argv) {
   let [selected, ...args] = argv;
   if (selected === '--help' || selected === '-h') {
-    console.log('FW launcher\n  start.bat [fwa|fwv|fwb|fwe|fwc|fws] [component arguments]\n  start.bat fwv ui --manifest <capture.json> [--port <port>]\n  start.bat --check\nFWV uses the fwv/ package and existing asset project. Component demos and reports use .local/. Pass an explicit project to open an existing host.');
+    console.log('FW launcher\n  start.bat [fwa|fwv|fwb|fwe|fwc|fws|redemption] [component arguments]\n  start.bat redemption [--no-open] [--port <port>]\n  start.bat fwv ui --manifest <capture.json> [--port <port>]\n  start.bat --check\nFWV uses the fwv/ package and existing asset project. Component demos and reports use .local/. Pass an explicit project to open an existing host.');
     return;
   }
   if (selected === '--check') {
-    const entries = Object.entries(components).map(([id, value]) => ({ id, entry: path.join(workspace, id, value.entry), bat: path.join(workspace, id, 'start.bat') }));
-    const missing = entries.filter(value => !fs.existsSync(value.entry) || !fs.existsSync(value.bat));
+    const entries = Object.entries(components).map(([id, value]) => {
+      const base = path.join(workspace, value.root || id);
+      return { id, entry: path.join(base, value.entry), bat: path.join(base, 'start.bat'),
+        ...(value.app ? { app: path.join(base, value.app) } : {}) };
+    });
+    const missing = entries.filter(value => !fs.existsSync(value.entry) || !fs.existsSync(value.bat) ||
+      (value.app && !fs.existsSync(value.app)));
     console.log(JSON.stringify({ ok: missing.length === 0, workspace, entries, missing }, null, 2));
     if (missing.length) process.exitCode = 1;
     return;
@@ -41,7 +47,8 @@ async function main(argv) {
   }
   const target = components[selected];
   if (!target) throw new Error(`Unknown component: ${selected}. Use --help to list entry points.`);
-  const root = path.join(workspace, selected);
+  const root = path.join(workspace, target.root || selected);
+  if (target.app) args = ['--app', path.join(root, target.app), ...args];
   const uiCapture = selected === 'fwv' && args[0] === 'ui';
   const entry = path.join(root, uiCapture ? 'ui/cli.mjs' : target.entry);
   if (uiCapture) args = ['serve', ...args.slice(1), ...(args.includes('--open') ? [] : ['--open'])];

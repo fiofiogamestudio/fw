@@ -4,6 +4,8 @@ FW 是组件工作台和工程入口。程序源码集中在本目录，其他�
 
 新游戏采用[统一 Project Layout](docs/project_layout.md)：单一工程根，日常目录为 `src/assets/docs/output/fw`，便捷入口为英文菜单 `start.bat`。工作台自身的组件开发布局与游戏宿主布局分别维护。
 
+从工作台根运行 `start.bat redemption` 打开 FWE 兑换码工作台。它使用同一工作台的 FWC 发码与反查。首次添加游戏或导入登记与关联的键文件，核对后保存。Key 在本机表单中可查看和修改。请将个人配置留在仓库外。自动测试可用 `FW_REDEMPTION_HOME` 选择临时目录，并传入 `--no-open`。
+
 Windows 双击本目录的 `start.bat` 可选择组件。以下命令均在外层工作台根执行（包含 `fw/`、`fwc/` 等目录）。
 
 | 组件 | 负责 | 不负责 |
