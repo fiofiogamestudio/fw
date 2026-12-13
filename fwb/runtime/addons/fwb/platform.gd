@@ -5,6 +5,7 @@ signal initialized(result: Dictionary)
 signal lifecycle_changed(event: String)
 signal interruption_changed(paused: bool, reasons: Array)
 signal storage_changed(result: Dictionary)
+signal storage_barrier_changed(result: Dictionary)
 signal ad_finished(result: Dictionary)
 signal request_finished(result: Dictionary)
 signal sdk_error(result: Dictionary)
@@ -39,6 +40,8 @@ var _configuration_loaded := false
 var _storage: Dictionary = {"state": "unknown", "durability": "unknown", "file_written": false}
 var _save_screen_active := false
 var _active_save_service: WeakRef
+var _storage_barrier: Dictionary = {}
+var _storage_sequence := 0
 
 
 func _ready() -> void:
@@ -221,9 +224,13 @@ func storage_status() -> Dictionary:
 
 func report_file_written(path: String) -> Dictionary:
 	# Called only AFTER the host's own write/rename succeeds. No save schema or second copy.
-	_storage = {"state": "file_written", "durability": "unknown", "file_written": true, "path": path}
+	var confirmed: bool = not OS.has_feature("web")
+	if _storage_barrier.get("state") == "confirmed":
+		for file: Dictionary in _storage_barrier.get("files", []):
+			if file.get("path") == ProjectSettings.globalize_path(path) and file.get("sha256") == FileAccess.get_sha256(path): confirmed = true
+	_storage = {"state": "file_written", "durability": "confirmed" if confirmed else "unknown", "file_written": true, "path": path}
 	storage_changed.emit(storage_status())
-	return request_storage_sync()
+	return storage_status() if confirmed else request_storage_sync()
 
 
 func request_storage_sync() -> Dictionary:
@@ -234,6 +241,46 @@ func request_storage_sync() -> Dictionary:
 		_storage["durability"] = "unknown"
 	storage_changed.emit(storage_status())
 	return storage_status()
+
+
+## Confirm opaque files in Godot's existing IDBFS. No secondary authoritative copy.
+func begin_storage_barrier(paths: Array) -> Dictionary:
+	if not _storage_barrier.is_empty() and _storage_barrier.get("state") != "confirmed":
+		return {"ok": false, "state": "busy", "id": _storage_barrier.get("id", "")}
+	var files: Array = []
+	for value: Variant in paths:
+		var path := str(value)
+		if not path.begins_with("user://") or path.contains("..") or not FileAccess.file_exists(path):
+			return {"ok": false, "state": "unavailable", "message": "待确认的存档文件不可读取。"}
+		var size := FileAccess.get_file_as_bytes(path).size()
+		files.append({"path": ProjectSettings.globalize_path(path), "sha256": FileAccess.get_sha256(path), "size": size})
+	if files.is_empty() or files.size() > 4:
+		return {"ok": false, "state": "unavailable", "message": "待确认的存档文件列表无效。"}
+	_storage_sequence += 1
+	_storage_barrier = {"ok": true, "id": "storage/%d/%d" % [Time.get_ticks_msec(), _storage_sequence], "files": files, "state": "verifying"}
+	if not OS.has_feature("web"):
+		_storage_barrier["state"] = "confirmed"
+		return _storage_barrier.duplicate(true)
+	retry_storage_barrier(str(_storage_barrier.id))
+	return _storage_barrier.duplicate(true)
+
+
+func retry_storage_barrier(id: String) -> Dictionary:
+	if _storage_barrier.get("id") != id or _storage_barrier.get("state") == "confirmed":
+		return {"ok": false, "state": "stale"}
+	_storage_barrier["state"] = "verifying"
+	request_storage_sync()
+	if _web_bridge == null or not OS.is_userfs_persistent():
+		_storage_barrier["state"] = "unknown"
+		_storage_barrier["message"] = "浏览器存储当前不可用；尚未确认保存。"
+		storage_barrier_changed.emit(_storage_barrier.duplicate(true))
+	else:
+		_web_bridge.watchPersistence(JSON.stringify(_storage_barrier))
+	return _storage_barrier.duplicate(true)
+
+
+func storage_barrier_status() -> Dictionary:
+	return _storage_barrier.duplicate(true)
 
 
 func request_rewarded_ad() -> Dictionary:
@@ -318,6 +365,15 @@ func _on_bridge_event(args: Array) -> void:
 	if not payload is Dictionary:
 		return
 	match str(payload.get("type", "")):
+		"persistence":
+			if str(payload.get("id", "")) != str(_storage_barrier.get("id", "")) or _storage_barrier.get("state") == "confirmed": return
+			var state := str(payload.get("state", "unknown"))
+			if state not in ["verifying", "unknown", "confirmed"]: return
+			_storage_barrier["state"] = state
+			_storage_barrier["message"] = str(payload.get("message", ""))
+			_storage["durability"] = "confirmed" if state == "confirmed" else "unknown"
+			storage_barrier_changed.emit(_storage_barrier.duplicate(true))
+			storage_changed.emit(storage_status())
 		"init":
 			_rewarded_available = bool(payload.get("rewarded_ads", false))
 			_commercial_available = bool(payload.get("commercial_ads", false))

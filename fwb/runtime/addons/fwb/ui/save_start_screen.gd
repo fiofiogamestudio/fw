@@ -20,6 +20,7 @@ var _palette: Dictionary = {}
 var _font_sizes: Dictionary = {}
 var _source := "local"
 var _finished := false
+var _redraw_pending := false
 var _operation_busy := false
 var _operation_error := ""
 var _pending: Callable
@@ -42,6 +43,7 @@ var _row_markers: Dictionary = {}
 var _local_tab: Button
 var _cloud_tab: Button
 var _selection_status: Label
+var _retry_persistence: Button
 var _local_card: VBoxContainer
 var _cloud_list: VBoxContainer
 var _status: Label
@@ -94,6 +96,9 @@ func _ready() -> void:
 func _exit_tree() -> void:
 	if is_instance_valid(_service) and _service.state_changed.is_connected(_on_state_changed):
 		_service.state_changed.disconnect(_on_state_changed)
+	if not _finished:
+		_finished = true
+		completed.emit({"ok": false, "status": "closed"})
 
 func _initialize() -> void:
 	await _service.initialize()
@@ -248,6 +253,11 @@ func _build() -> void:
 	_selection_status.name = "SelectionStatus"
 	_selection_status.hide()
 	actions.add_child(_selection_status)
+	_retry_persistence = _button(_text("retry_persistence"), true)
+	_retry_persistence.name = "RetryPersistence"
+	_retry_persistence.hide()
+	_retry_persistence.pressed.connect(_retry_save_confirmation)
+	actions.add_child(_retry_persistence)
 	_backup = CheckBox.new()
 	_backup.name = "AutoBackup"
 	_backup.text = _text("auto_backup")
@@ -348,7 +358,7 @@ func _source_row(source: String, caption: String) -> Button:
 	return row
 
 func _select_source(source: String) -> void:
-	if _operation_busy or _finished or _confirm_layer.visible:
+	if _operation_busy or _finished or _write_pending() or _confirm_layer.visible:
 		return
 	_source = source
 	_update_source_visibility()
@@ -470,6 +480,23 @@ func _on_state_changed(state: Dictionary) -> void:
 	if _finished or _local_card == null:
 		return
 	_state = state.duplicate(true)
+	if state.get("status") == "selected" and not state.get("selection", {}).is_empty():
+		_complete_choice({"ok": true, "status": "selected", "selection": state.selection.duplicate(true)})
+		return
+	var persistence: Dictionary = state.get("persistence", {})
+	_retry_persistence.visible = _write_pending() and persistence.get("state") == "unknown"
+	_retry_persistence.disabled = _operation_busy or not persistence.get("can_retry", false)
+	# A synchronous save notification can arrive inside a button's input dispatch.
+	# Keep that control in the tree until the event returns, and draw the latest state.
+	if not _redraw_pending:
+		_redraw_pending = true
+		_redraw_state.call_deferred()
+
+func _redraw_state() -> void:
+	_redraw_pending = false
+	if _finished or not is_inside_tree():
+		return
+	var state := _state
 	var previous_focus := get_viewport().gui_get_focus_owner()
 	var focus_name := str(previous_focus.name) if previous_focus != null else ""
 	_clear(_local_card)
@@ -515,8 +542,16 @@ func _on_state_changed(state: Dictionary) -> void:
 		_cloud_heading.visible = cloud_available or _source == "cloud"
 	_status.text = _status_message(state, clouds)
 	_status.visible = not _is_cover() or clouds.is_empty() or loading or write_busy or _operation_busy or not cloud_available or not str(state.get("error", "")).is_empty() or not _operation_error.is_empty()
-	_selection_status.text = _operation_error
-	_selection_status.visible = _is_cover() and not _operation_error.is_empty()
+	var persistence: Dictionary = state.get("persistence", {})
+	var persistence_pending := _write_pending()
+	_selection_status.text = _text("persistence_verifying") if persistence.get("state") == "verifying" else _text("persistence_unknown")
+	if persistence_pending and persistence.get("state") == "unknown" and not persistence.get("can_retry", false):
+		_selection_status.text = _text("persistence_unavailable")
+	if not persistence_pending:
+		_selection_status.text = _operation_error
+	_selection_status.visible = persistence_pending or (_is_cover() and not _operation_error.is_empty())
+	if persistence_pending:
+		_status.hide()
 	_status.add_theme_color_override("font_color", _color("warning", Color("e2bf8b")) if not str(state.get("error", "")).is_empty() or not _operation_error.is_empty() else _color("muted", MUTED))
 	for item: Dictionary in clouds:
 		var cloud_panel := _panel()
@@ -592,7 +627,7 @@ func _details(record: Dictionary) -> String:
 	return summary
 
 func _refresh_cloud() -> void:
-	if _operation_busy or _finished:
+	if _operation_busy or _finished or _write_pending():
 		return
 	_operation_error = ""
 	await _service.refresh()
@@ -622,7 +657,7 @@ func _choose_cloud(id: String) -> void:
 	await _run_choice("choose_cloud", [id])
 
 func _run_choice(method: String, arguments: Array) -> void:
-	if _operation_busy or _finished:
+	if _operation_busy or _finished or _write_pending():
 		return
 	_operation_busy = true
 	_operation_error = ""
@@ -632,16 +667,46 @@ func _run_choice(method: String, arguments: Array) -> void:
 		backup_selected = _backup_supported() and _backup.button_pressed
 	arguments.append(backup_selected)
 	var result: Dictionary = await _service.callv(method, arguments)
-	if not is_inside_tree():
+	if not is_inside_tree() or _finished:
 		return
 	_operation_busy = false
 	if bool(result.get("ok", false)):
-		_finished = true
-		_set_actions_disabled(_local_card, true)
-		_set_actions_disabled(_cloud_list, true)
-		completed.emit(result)
+		_complete_choice(result)
 	else:
-		_operation_error = _text("selection_error")
+		_operation_error = "" if result.get("status") == "persistence_pending" else _text("selection_error")
+		_on_state_changed(_service.snapshot())
+
+func _complete_choice(result: Dictionary) -> void:
+	if _finished:
+		return
+	_finished = true
+	_operation_busy = false
+	_set_actions_disabled(_local_card, true)
+	_set_actions_disabled(_cloud_list, true)
+	_retry_persistence.disabled = true
+	_refresh.disabled = true
+	_backup.disabled = true
+	if _is_cover():
+		_local_tab.disabled = true
+		_cloud_tab.disabled = true
+	completed.emit(result)
+
+func _write_pending() -> bool:
+	return _state.get("persistence", {}).get("state", "") in ["verifying", "unknown"]
+
+func _retry_save_confirmation() -> void:
+	if _operation_busy or _finished or not _state.get("persistence", {}).get("can_retry", false):
+		return
+	_operation_busy = true
+	_operation_error = ""
+	_on_state_changed(_state)
+	var result: Dictionary = _service.retry_pending_save()
+	if _finished:
+		return
+	_operation_busy = false
+	if result.get("ok", false):
+		_complete_choice(result)
+	else:
 		_on_state_changed(_service.snapshot())
 
 func _on_backup_toggled(value: bool) -> void:
@@ -693,7 +758,7 @@ func _build_confirmation() -> void:
 	_confirm_layer.hide()
 
 func _confirm(title_text: String, message: String, action: String, callback: Callable) -> void:
-	if _operation_busy or _finished:
+	if _operation_busy or _finished or _write_pending():
 		return
 	_restore_focus = get_viewport().gui_get_focus_owner()
 	_pending = callback
@@ -839,7 +904,9 @@ func _chinese() -> Dictionary:
 		"auto_backup": "本局自动备份到云端", "backup_note": "继续云档将更新所选云档；选择本地或新游戏将新建云档。仅本局生效。", "footer": "云端连接失败不影响本地游戏。",
 		"new_confirm_title": "开始新的旅程？", "new_confirm_body": "当前设备的本地进度将被替换。已有云端存档不会被修改。",
 		"cloud_confirm_title": "读取云端进度？", "cloud_confirm_body": "「%s」将替换此设备的本地进度。尚未备份的本地进度将丢失。",
-		"cancel": "取消", "selection_error": "存档操作未完成，请重试或选择其他存档。", "missing_service": "存档服务未配置。"
+		"cancel": "取消", "selection_error": "存档操作未完成，请重试或选择其他存档。", "missing_service": "存档服务未配置。",
+		"persistence_verifying": "正在确认存档已保存，请稍候…", "persistence_unknown": "保存结果尚未确认。请保留此页并重试确认。", "retry_persistence": "重试保存确认",
+		"persistence_unavailable": "当前无法确认保存结果。请保留此页，尚不能进入游戏。"
 	}
 
 func _english() -> Dictionary:
@@ -855,5 +922,7 @@ func _english() -> Dictionary:
 		"auto_backup": "Back up this session to the cloud", "backup_note": "A cloud choice updates that save. Local or new games create a separate cloud save. This session only.", "footer": "Local play stays available without a cloud connection.",
 		"new_confirm_title": "Start a new journey?", "new_confirm_body": "This will replace progress on this device. Existing cloud saves will stay unchanged.",
 		"cloud_confirm_title": "Load cloud progress?", "cloud_confirm_body": "“%s” will replace progress on this device. Local progress that has not been backed up will be lost.",
-		"cancel": "Cancel", "selection_error": "The save operation did not finish. Retry or choose another save.", "missing_service": "The save service is not configured."
+		"cancel": "Cancel", "selection_error": "The save operation did not finish. Retry or choose another save.", "missing_service": "The save service is not configured.",
+		"persistence_verifying": "Confirming the save. Please wait…", "persistence_unknown": "Saving is not yet confirmed. Keep this page open and retry confirmation.", "retry_persistence": "Retry save confirmation",
+		"persistence_unavailable": "Saving cannot be confirmed here. Keep this page open; the game cannot start yet."
 	}

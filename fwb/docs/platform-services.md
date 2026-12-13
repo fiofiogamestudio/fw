@@ -82,7 +82,13 @@ func start_game() -> void:
 
 `validate_progress_bytes` 返回 `{ok:true,summary:"第 3 天",playtime:300}` 或 `{ok:false,message:"..."}`；`make_new_progress_bytes` 返回新存档的 `PackedByteArray`。`updated_at` 为 Unix 秒、`playtime` 为秒。自定义适配器也使用同一合同。不要先创建会自动写存档的游戏系统再弹选档页；`open_save_screen` 会拒绝在已上报 gameplay_start 后调用。
 
-正常游戏保存成功之后，通知服务读取最新本地内容：
+Web 的 `FileAccess` 成功只表示内存文件系统已写入。玩法应先保存候选事务，等待 `begin_storage_barrier(["user://progress.json"])` 返回或 `storage_barrier_changed(result)` 发出同一 `id` 的 `state:"confirmed"`，再提交内存模型、显示结果并通知备份。原生立即返回 `confirmed`，不增加异步等待。
+
+该确认在 Godot 现有 `/userfs` IndexedDB 中，用一次只读事务读取同目录的 1–4 个文件，比较长度和 SHA-256；不创建影子存档。文件大小上限各 9 MiB。主档和本次写入的附属账本可一起确认。`request_storage_sync()` 只是请求同步，不能替代确认。
+
+`verifying` 期间锁住后续写入；超时或存储错误返回 `unknown`，不能宣称回滚成功或重新计算原操作。保留同一候选，通过 `retry_storage_barrier(id)` 确认同一字节代次。迟到回调必须同时匹配请求 ID 和宿主生命周期。等待期间的 `beforeunload` 只是辅助保护，强制关闭、崩溃和清除网站存储仍不受保证。
+
+确认后，通知服务读取最新本地内容：
 
 ```gdscript
 FwbPlatform.report_file_written("user://progress.json")
@@ -90,7 +96,9 @@ if is_instance_valid(save_service):
     save_service.notify_local_saved()
 ```
 
-通知只安排备份，不改变游戏事务或奖励。持续保存不会无限推迟上传，上传时读取最新已提交数据；平台每分钟上传限制仍有效。不要在未成功写盘时通知。关闭游戏时调用 `save_service.dispose()` 并释放节点；浏览器关闭过程不保证来得及上传最后一次变化。
+通知只安排备份，不改变游戏事务或奖励。持续保存不会无限推迟上传，上传时读取最新已提交数据；平台每分钟上传限制仍有效。不要在未确认时通知。关闭游戏时调用 `save_service.dispose()` 并释放节点；浏览器关闭过程不保证来得及上传最后一次变化。
+
+自定义启动 UI 也应处理异步选档：`choose_new/choose_cloud` 在 Web 写入后先返回 `{ok:false,status:"persistence_pending",persistence:{state,id,can_retry}}`。观察 `state_changed` 的 `status:"selected"` 后才进入游戏。读取 `snapshot().persistence` 展示等待状态，`unknown` 时仅调用 `retry_pending_save()`，不要再次创建或导入。默认启动页面已经实现这一流程。
 
 ## 运行中的云备份面板
 

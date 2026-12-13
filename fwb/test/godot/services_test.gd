@@ -106,7 +106,7 @@ func choose_later(save: Node) -> void:
 func refresh_later(save: Node) -> void:
 	async_result = await save.refresh()
 
-func complete_picker(platform: Node) -> void:
+func complete_picker(platform: Node, close_without_selection: bool = false) -> void:
 	for i in 4:
 		await process_frame
 	for child in platform.get_children():
@@ -114,7 +114,10 @@ func complete_picker(platform: Node) -> void:
 			check(child.layer >= 100, "startup picker draws above the host's later main-scene background")
 			for screen in child.get_children():
 				if screen is Control and screen.has_signal("completed"):
-					screen.completed.emit(screen._service.choose_local())
+					if close_without_selection:
+						screen.queue_free()
+					else:
+						screen._complete_choice(screen._service.choose_local())
 
 func _run() -> void:
 	var provider := Provider.new()
@@ -316,6 +319,10 @@ func _run() -> void:
 	platform.sdk_status = "unavailable"
 	platform.platform = "taptap-h5"
 	root.add_child(platform)
+	complete_picker(platform, true)
+	var closed: Dictionary = await platform.open_save_screen(adapter, {"gameId": "test.game", "enabled": true})
+	check(not closed.ok and closed.status == "closed" and platform.active_save_service() == null, "closing the picker resolves its caller without starting a session")
+	await process_frame
 	complete_picker(platform)
 	var opened: Dictionary = await platform.open_save_screen(adapter, {"gameId": "test.game", "enabled": true})
 	check(opened.ok and opened.service == platform.active_save_service(), "factory picker returns live service for local fallback session")

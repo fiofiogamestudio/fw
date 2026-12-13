@@ -30,6 +30,7 @@ var _remote_uncertain := false
 var _selection: Dictionary = {}
 var _selection_nonce := ""
 var _operation := ""
+var _pending_write: Dictionary = {}
 
 
 func setup(platform: Object, adapter: Object, options: Dictionary = {}) -> void:
@@ -39,6 +40,8 @@ func setup(platform: Object, adapter: Object, options: Dictionary = {}) -> void:
 	process_mode = Node.PROCESS_MODE_ALWAYS
 	if is_instance_valid(_platform) and _platform.has_signal("lifecycle_changed"):
 		_platform.lifecycle_changed.connect(_on_lifecycle)
+	if is_instance_valid(_platform) and _platform.has_signal("storage_barrier_changed"):
+		_platform.storage_barrier_changed.connect(_on_storage_barrier_changed)
 	_state = {"phase": "idle", "status": "idle", "local": {}, "clouds": [], "archives": [],
 		"loading": false, "busy": false, "cloud_available": false, "error": "", "message": "", "selection": {}}
 	_update_local()
@@ -120,14 +123,12 @@ func choose_new(confirmed: bool = false, auto_backup: bool = false) -> Dictionar
 	if _state.get("local", {}).get("exists", false) and not confirmed:
 		return _failure("confirmation_required", "重新开始将替换本地进度，请先确认。")
 	_cancel_refresh()
+	_reset_consent()
+	_begin("create")
 	var result: Dictionary = _adapter.create_new_save()
 	if not result.get("ok", false):
 		return _finish(_failure("local_write_failed", str(result.get("message", "创建本地存档失败。"))))
-	_report_written(result)
-	_reset_consent()
-	_create_allowed = auto_backup
-	_update_local()
-	return _select("new", "", auto_backup)
+	return _confirm_written(result, "new", "", auto_backup)
 
 
 func choose_cloud(id: String, auto_backup: bool = false) -> Dictionary:
@@ -138,6 +139,7 @@ func choose_cloud(id: String, auto_backup: bool = false) -> Dictionary:
 	if not _archives.has(id):
 		return _failure("not_listed", "请刷新并选择本次列出的云存档。")
 	var archive: Dictionary = _archives[id].duplicate(true)
+	_reset_consent()
 	_begin("download")
 	var epoch := _epoch
 	var response: Dictionary = await _platform.read_cloud_bytes(str(archive.archive_uuid), str(archive.file_id))
@@ -152,17 +154,99 @@ func choose_cloud(id: String, auto_backup: bool = false) -> Dictionary:
 	var valid: Dictionary = _adapter.validate_save(bytes)
 	if not valid.get("ok", false):
 		return _finish(_failure("invalid_save", str(valid.get("message", "此存档与当前游戏不兼容，本地存档已保留。"))))
+	if _platform_write_pending():
+		return _finish(_failure("busy", "另一笔存档写入尚未确认。"))
 	# Only this explicit user action is permitted to replace the host's local master.
 	var imported: Dictionary = _adapter.import_save(bytes)
 	if not imported.get("ok", false):
 		return _finish(_failure("local_write_failed", str(imported.get("message", "写入失败，未切换存档。"))))
-	_report_written(imported)
-	_reset_consent()
-	_remote_uncertain = false
-	_target_uuid = str(archive.archive_uuid)
-	_target_file = str(archive.file_id)
-	_update_local()
-	return _select("cloud", id, auto_backup)
+	return _confirm_written(imported, "cloud", id, auto_backup, archive)
+
+
+## Retry acknowledgement of the same bytes; never re-run create/import after an unknown result.
+func retry_pending_save() -> Dictionary:
+	if _disposed or _pending_write.is_empty():
+		return _failure("no_pending_save", "没有等待确认的存档。")
+	if _pending_write.get("state") != "unknown":
+		return _pending_result()
+	var id := str(_pending_write.get("id", ""))
+	if id.is_empty() or not is_instance_valid(_platform) or not _platform.has_method("retry_storage_barrier"):
+		return _pending_result()
+	var result: Dictionary = _platform.retry_storage_barrier(id)
+	_on_storage_barrier_changed(result)
+	return _selection_result() if _pending_write.is_empty() else _pending_result()
+
+
+func _confirm_written(written: Dictionary, source: String, id: String, auto_backup: bool, archive: Dictionary = {}) -> Dictionary:
+	_pending_write = {"id": "", "state": "verifying", "source": source, "cloud_id": id,
+		"auto_backup": auto_backup, "archive": archive.duplicate(true)}
+	_operation = "persist"
+	_report_written(written)
+	var barrier: Dictionary
+	if is_instance_valid(_platform) and _platform.has_method("begin_storage_barrier"):
+		barrier = _platform.begin_storage_barrier([str(written.get("path", ""))])
+	elif not OS.has_feature("web"):
+		# Native adapters already finish their write synchronously; no browser claim is made.
+		barrier = {"ok": true, "state": "confirmed", "id": "native"}
+	else:
+		barrier = {"ok": false, "state": "unavailable"}
+	# begin may synchronously emit before returning its id. Its returned state is authoritative.
+	if barrier.get("ok", false) and not str(barrier.get("id", "")).is_empty():
+		_pending_write["id"] = str(barrier.id)
+		_on_storage_barrier_changed(barrier)
+	else:
+		_publish_persistence("unknown")
+	return _selection_result() if _pending_write.is_empty() else _pending_result()
+
+
+func _on_storage_barrier_changed(result: Dictionary) -> void:
+	if _disposed or _pending_write.is_empty() or str(_pending_write.get("id", "")).is_empty():
+		return
+	if str(result.get("id", "")) != str(_pending_write.id):
+		return
+	var state := str(result.get("state", ""))
+	if state == "confirmed":
+		var pending := _pending_write.duplicate(true)
+		_pending_write.clear()
+		_state["persistence"] = {"state": "confirmed", "id": str(result.id), "can_retry": false}
+		_create_allowed = bool(pending.auto_backup) and pending.source == "new"
+		if pending.source == "cloud" and not bool(pending.get("consent_revoked", false)):
+			_remote_uncertain = false
+			_target_uuid = str(pending.archive.get("archive_uuid", ""))
+			_target_file = str(pending.archive.get("file_id", ""))
+		_update_local()
+		_select(str(pending.source), str(pending.cloud_id), bool(pending.auto_backup))
+	elif state in ["verifying", "unknown"]:
+		_publish_persistence(state)
+
+
+func _publish_persistence(state: String) -> void:
+	_pending_write["state"] = state
+	_operation = "persist"
+	_state["phase"] = "persist"
+	_state["status"] = "persistence_" + state
+	_state["busy"] = true
+	_state["loading"] = false
+	_state["error"] = ""
+	_state["message"] = "正在确认存档已保存，请稍候…" if state == "verifying" else "保存结果尚未确认。请保留此页并重试确认。"
+	_state["persistence"] = {"state": state, "id": str(_pending_write.get("id", "")),
+		"can_retry": state == "unknown" and not str(_pending_write.get("id", "")).is_empty()}
+	_publish()
+
+
+func _pending_result() -> Dictionary:
+	return {"ok": false, "status": "persistence_pending", "persistence": _state.get("persistence", {}).duplicate(true)}
+
+
+func _selection_result() -> Dictionary:
+	return {"ok": true, "status": "selected", "selection": _selection.duplicate(true)}
+
+
+func _platform_write_pending() -> bool:
+	if not is_instance_valid(_platform) or not _platform.has_method("storage_barrier_status"):
+		return false
+	var barrier: Dictionary = _platform.storage_barrier_status()
+	return not barrier.is_empty() and barrier.get("state") != "confirmed"
 
 
 func start_session(selection: Dictionary) -> Dictionary:
@@ -204,9 +288,12 @@ func stop() -> void:
 	if _operation == "upload":
 		_remote_uncertain = true
 	_epoch += 1
-	_operation = ""
-	_state["busy"] = false
+	_operation = "persist" if not _pending_write.is_empty() else ""
+	_state["busy"] = not _pending_write.is_empty()
 	_state["loading"] = false
+	if not _pending_write.is_empty():
+		_pending_write["auto_backup"] = false
+		_pending_write["consent_revoked"] = true
 
 
 func dispose() -> void:
@@ -217,6 +304,8 @@ func dispose() -> void:
 	set_process(false)
 	if is_instance_valid(_platform) and _platform.has_signal("lifecycle_changed") and _platform.lifecycle_changed.is_connected(_on_lifecycle):
 		_platform.lifecycle_changed.disconnect(_on_lifecycle)
+	if is_instance_valid(_platform) and _platform.has_signal("storage_barrier_changed") and _platform.storage_barrier_changed.is_connected(_on_storage_barrier_changed):
+		_platform.storage_barrier_changed.disconnect(_on_storage_barrier_changed)
 
 
 func _on_lifecycle(event: String) -> void:
@@ -227,6 +316,10 @@ func _on_lifecycle(event: String) -> void:
 		_archives.clear()
 		_state["clouds"] = []
 		_state["archives"] = []
+		if not _pending_write.is_empty():
+			_state["backup_suspended"] = true
+			_publish_persistence(str(_pending_write.state))
+			return
 		_state["status"] = "backup_suspended"
 		_state["backup_suspended"] = true
 		_state["message"] = "返回后台后已暂停自动备份；请重新打开游戏并选择存档以恢复。"
@@ -239,7 +332,7 @@ func _report_written(result: Dictionary) -> void:
 
 
 func _process(_delta: float) -> void:
-	if _session and _auto_allowed and _dirty and not _remote_uncertain and _operation.is_empty() and _now() >= _next_upload:
+	if _session and _auto_allowed and _dirty and not _remote_uncertain and _operation.is_empty() and not _platform_write_pending() and _now() >= _next_upload:
 		_dirty = false
 		_upload(true)
 
@@ -247,7 +340,7 @@ func _process(_delta: float) -> void:
 func _upload(automatic: bool) -> Dictionary:
 	if _disposed or not _adapter_ready() or _state.get("phase") == "invalid_config":
 		return _failure("unavailable", "")
-	if not _operation.is_empty():
+	if not _operation.is_empty() or _platform_write_pending():
 		return _failure("busy", "存档操作正在进行。")
 	if _remote_uncertain:
 		return _failure("reconciliation_required", "上次上传结果未确认，请重新列出并选择云存档后再同步。")
@@ -421,7 +514,7 @@ func _reset_consent() -> void:
 
 
 func _can_choose() -> bool:
-	return not _disposed and _state.get("phase") != "invalid_config" and (_operation.is_empty() or _operation == "refresh")
+	return not _disposed and _pending_write.is_empty() and not _platform_write_pending() and _state.get("phase") != "invalid_config" and (_operation.is_empty() or _operation == "refresh")
 
 
 func _cancel_refresh() -> void:
